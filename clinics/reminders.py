@@ -14,6 +14,12 @@ from clinics.booking import Appointment
 
 logger = logging.getLogger(__name__)
 
+# First digit of a local mobile number (after the 0) -> country code.
+COUNTRY_CODES = {"7": "+964", "1": "+880"}  # Iraq, Bangladesh
+LOCAL_DIGITS = 10  # digits in a local mobile number, without the first 0
+
+MAX_ATTEMPTS = 3  # how many times to try each SMS, in total
+
 
 class SmsClient(Protocol):
     def send(self, to: str, text: str) -> None: ...
@@ -22,32 +28,61 @@ class SmsClient(Protocol):
 def normalise_phone(phone: str) -> str:
     """Turns a local phone number into international format for the SMS provider.
 
-    "0750 123 4567" -> "+9647501234567"
+    The country comes from the first digits of the number:
+    "0750 123 4567" -> "+9647501234567" (Iraq)
+    "01712 345 678" -> "+8801712345678" (Bangladesh)
+
+    Raises ValueError if the number is not recognised.
     """
-    digits = "".join(ch for ch in phone if ch.isdigit())
-    if phone.strip().startswith("+"):
+    # int() also reads Arabic, Kurdish and Bengali digits.
+    digits = "".join(str(int(ch)) for ch in phone if ch.isdecimal())
+    if phone.strip().startswith("+") and digits:
         return "+" + digits
     if digits.startswith("00"):
         return "+" + digits[2:]
-    return "+964" + digits.lstrip("0")
+
+    local = digits.removeprefix("0")
+    if len(local) == LOCAL_DIGITS:
+        for first_digit, country_code in COUNTRY_CODES.items():
+            if local.startswith(first_digit):
+                return country_code + local
+    raise ValueError("phone number not recognised")  # do not put the number in the message
 
 
 def due_reminders(
     appointments: Iterable[Appointment], now: datetime, hours_before: int = 24
 ) -> list[Appointment]:
-    """Appointments starting in the next `hours_before` hours with no reminder yet."""
+    """Booked appointments starting in the next `hours_before` hours with no reminder yet."""
     window_end = now + timedelta(hours=hours_before)
     return [
         a
         for a in appointments
-        if now <= a.starts_at <= window_end and not a.reminder_sent
+        if a.status == "booked"
+        and now <= a.starts_at <= window_end
+        and not a.reminder_sent
     ]
+
+
+def _send_with_retries(sms: SmsClient, to: str, text: str) -> bool:
+    """Tries to send one SMS. Returns True only if the provider accepted it."""
+    for _ in range(MAX_ATTEMPTS):
+        try:
+            sms.send(to, text)
+            return True
+        except Exception as error:
+            # Log the type only: the full message could contain the phone number.
+            logger.warning("SMS attempt failed: %s", type(error).__name__)
+    return False
 
 
 def send_reminders(
     appointments: Iterable[Appointment], sms: SmsClient, now: datetime
 ) -> int:
-    """Sends reminders and returns how many were sent."""
+    """Sends reminders and returns how many were really sent.
+
+    If a reminder cannot be sent, its appointment ID is logged as an error
+    for the call centre, and the next patient is still reminded.
+    """
     sent = 0
     for a in due_reminders(appointments, now):
         text = (
@@ -55,9 +90,14 @@ def send_reminders(
             f"{a.starts_at:%H:%M} on {a.starts_at:%d %B}."
         )
         try:
-            sms.send(normalise_phone(a.patient_phone), text)
-        except Exception:
-            logger.warning("SMS failed for appointment %s", a.appointment_id)
-        a.reminder_sent = True
-        sent += 1
+            to = normalise_phone(a.patient_phone)
+        except ValueError:
+            logger.error("Phone number not recognised for appointment %s", a.appointment_id)
+            continue
+
+        if _send_with_retries(sms, to, text):
+            a.reminder_sent = True
+            sent += 1
+        else:
+            logger.error("SMS failed for appointment %s", a.appointment_id)
     return sent
